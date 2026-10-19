@@ -1,0 +1,23 @@
+# Tested with Python 3.10.
+# RTX 50-series (Blackwell, sm_120) needs CUDA 12.8 builds of torch. Install torch first:
+#   pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+# then: pip install -r requirements.txt
+
+# Core deep-learning stack
+torch==2.7.1
+torchvision==0.22.1
+timm==0.9.16            # MAE ViT blocks in models/models_mae.py
+
+# Image processing and numerical utilities
+numpy==1.26.4
+opencv-python==4.10.0.84
+Pillow==12.3.0
+scikit-image==0.25.2
+
+# Training utilities
+tqdm==4.70.1
+dominate==2.9.1         # util/html.py, imported by util/visualizer.py
+
+# Only needed for the pix2pix baseline (models/pix2pix_model.py)
+pytorch-msssim==1.0.0
+pytorch-ssim==0.1
