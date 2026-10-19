@@ -1,5 +1,6 @@
 .venv/
 datasets/
+docs/
 __pycache__/
 *.pyc
 *.pth
