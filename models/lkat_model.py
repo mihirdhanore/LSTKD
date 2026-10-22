@@ -430,7 +430,7 @@ class lkatModel(BaseModel):
         BaseModel.initialize(self, opt)
         self.isTrain = opt.isTrain
         # specify the training losses you want to print out. The program will call base_model.get_current_losses
-        self.loss_names = ['G_GAN', 'L1','D_real', 'D_fake']
+        self.loss_names = ['G_GAN', 'L1', 'vgg', 'tv', 'D_real', 'D_fake']
         # specify the models you want to save to the disk. The program will call base_model.save_networks and base_model.load_networks
         if self.isTrain:
             self.model_names = ['G3', 'D']
@@ -457,10 +457,9 @@ class lkatModel(BaseModel):
             self.vgg = Vgg16().type(torch.cuda.FloatTensor)
             self.optimizers=[]
             # initialize optimizers
-            self.optimizer_G = torch.optim.AdamW(self.netG3.parameters(),
-                                                lr=opt.lr, betas=(opt.beta1, 0.999))
-            self.optimizer_D = torch.optim.AdamW(self.netD.parameters(),
-                                                lr=opt.lr, betas=(opt.beta1, 0.999))
+            # --optimizer adam (default, LKAT-GAN paper) or adamw (original code, use with --lr 0.0005)
+            self.optimizer_G = networks.make_optimizer(self.netG3.parameters(), opt)
+            self.optimizer_D = networks.make_optimizer(self.netD.parameters(), opt)
             self.optimizers.append(self.optimizer_G)
             self.optimizers.append(self.optimizer_D)
 
@@ -515,6 +514,7 @@ class lkatModel(BaseModel):
         diff_i = torch.sum(torch.abs(self.fake_B[:, :, :, 1:] - self.fake_B[:, :, :, :-1]))
         diff_j = torch.sum(torch.abs(self.fake_B[:, :, 1:, :] - self.fake_B[:, :, :-1, :]))
         self.tv_loss = (diff_i + diff_j) / (256 * 256)
+        self.loss_tv = self.tv_loss
 
         self.loss_G = self.loss_G_GAN * self.w_gan + self.loss_vgg * self.w_vgg +self.tv_loss*self.w_tv+self.loss_L1
         self.loss_G.backward()

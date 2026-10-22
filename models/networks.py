@@ -30,10 +30,24 @@ def get_norm_layer(norm_type='instance'):
     return norm_layer
 
 
+def make_optimizer(params, opt):
+    """Adam (paper setting, default) or AdamW (the original lkat code) via --optimizer."""
+    name = getattr(opt, 'optimizer', 'adam')
+    if name == 'adam':
+        return torch.optim.Adam(params, lr=opt.lr, betas=(opt.beta1, 0.999))
+    if name == 'adamw':
+        return torch.optim.AdamW(params, lr=opt.lr, betas=(opt.beta1, 0.999))
+    raise ValueError('unknown --optimizer %s' % name)
+
+
 def get_scheduler(optimizer, opt):
     if opt.lr_policy == 'lambda':
+        # pix2pix (default): constant for niter epochs, then linear decay over niter_decay epochs, never 0.
+        # legacy: the original rule of this repo (decay starts one epoch early; the last epoch runs at lr 0).
+        offset = 1 if getattr(opt, 'lr_rule', 'legacy') == 'legacy' else 0
+
         def lambda_rule(epoch):
-            lr_l = 1.0 - max(0, epoch + 1 + opt.epoch_count - opt.niter) / float(opt.niter_decay + 1)
+            lr_l = 1.0 - max(0, epoch + offset + opt.epoch_count - opt.niter) / float(opt.niter_decay + 1)
             return lr_l
 
         scheduler = lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda_rule)
