@@ -1,0 +1,8 @@
+method,ssim,psnr,cite_by_default,source,note
+CycleGAN,0.3046,12.17,0,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
+Pix2pix,0.4981,15.10,0,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
+SCGAN,0.5252,15.48,1,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
+TIC-CGAN,0.5337,15.52,1,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
+PealGAN,0.4292,14.83,1,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
+MUGAN,0.5352,15.55,1,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
+LKAT-GAN,0.5435,15.79,0,LKAT-GAN paper (KAIST),"reported; 23,925 test images, different split; SSIM/PSNR only"
