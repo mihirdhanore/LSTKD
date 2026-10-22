@@ -32,7 +32,8 @@ class BaseOptions():
                             help='chooses which model to use. cycle_gan, pix2pix,lkat')
         parser.add_argument('--which_direction', type=str, default='AtoB', help='AtoB or BtoA')
         parser.add_argument('--nThreads', default=2, type=int, help='# threads for loading data')
-        parser.add_argument('--checkpoints_dir', type=str, default='./checkpoints/', help='models are saved here')
+        parser.add_argument('--checkpoints_dir', type=str, default='C:/lstkd_runs',
+                            help='run folders <checkpoints_dir>/<name>/ go here (outside the repo; old default ./checkpoints/)')
         parser.add_argument('--norm', type=str, default='instance',
                             help='instance normalization or batch normalization')
         parser.add_argument('--display_winsize', type=int, default=256, help='display window size')
@@ -57,6 +58,13 @@ class BaseOptions():
         parser.add_argument('--w_vgg', type=float, default=1, help='weight of the vgg loss')
         parser.add_argument('--w_tv', type=float, default=1, help='weight of the tv loss')
         parser.add_argument('--use_condition', type=int, default=1, help='1 means add condition in discriminator')
+        parser.add_argument('--seed', type=int, default=20, help='random seed (train_new.py always used 20)')
+        parser.add_argument('--metric_impl', type=str, default='skimage', choices=['skimage', 'model'],
+                            help="skimage: same SSIM/PSNR for every model; model: each model's own get_ssim/get_psnr (old)")
+        parser.add_argument('--legacy_csv', action='store_true',
+                            help='also append the old result1101_gll.csv / each_epoch_*_gll.csv files in the current folder')
+        parser.add_argument('--test_flip', action='store_true',
+                            help='keep random horizontal flips on test images (old behaviour); default: test images are not flipped')
         self.initialized = True
         return parser
 
