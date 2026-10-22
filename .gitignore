@@ -11,3 +11,8 @@ __pycache__/
 checkpoints/
 runs/
 *.log
+# run outputs (runs default to C:/lstkd_runs, outside the repo)
+results/
+epoch_*_result*/
+/*.csv
+*.pth.tar

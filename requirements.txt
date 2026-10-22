@@ -21,3 +21,10 @@ dominate==2.9.1         # util/html.py, imported by util/visualizer.py
 # Only needed for the pix2pix baseline (models/pix2pix_model.py)
 pytorch-msssim==1.0.0
 pytorch-ssim==0.1
+
+# Evaluation and benchmarking (test.py, benchmark.py, scripts/combine_results.py)
+lpips==0.1.4            # LPIPS (AlexNet)
+torch-fidelity==0.4.0   # FID
+thop==0.1.1.post2209072238  # MACs cross-check
+nvidia-ml-py==13.615.71 # NVML power/energy (import pynvml)
+matplotlib==3.10.9      # epoch figures
