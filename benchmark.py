@@ -1,7 +1,7 @@
 """Efficiency benchmark of a generator (inference only, batch 1, 3x256x256).
 
   python benchmark.py --model lkat --name <run> [--which_epoch best]   (omit --which_epoch for random init)
-  python benchmark.py --model student --student_width 32 --name <run> [--which_epoch best]
+  python benchmark.py --model student --student_width 32 --name <run> [--which_epoch best]   (add --student_no_vit for a no-ViT student; also read from the run's config.json)
   python benchmark.py ... --device cpu   (CPU latency only; writes benchmark_cpu.csv, no power/energy/GPU memory)
 
 Measures params, FLOPs/MACs, checkpoint size, CUDA-synchronised latency/FPS, peak inference memory,
@@ -205,6 +205,9 @@ def main():
     if getattr(opt, 'student_width', None) is not None:
         res['student_width'] = opt.student_width
         fields.insert(fields.index('generator') + 1, 'student_width')
+    if getattr(opt, 'student_no_vit', None) is not None:
+        res['student_no_vit'] = int(opt.student_no_vit)
+        fields.insert(fields.index('generator') + 1, 'student_no_vit')
     ru.write_csv(os.path.join(out_dir, 'benchmark_cpu.csv' if cpu else 'benchmark.csv'), [res], fields)
     for k in fields:
         if k in res:

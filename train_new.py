@@ -67,6 +67,13 @@ if __name__ == '__main__':
     opt2 = TestOptions().parse(ignore_unknown=True)
     opt2.serial_batches = False  # data/__init__.py uses shuffle=opt.serial_batches -> test loader is NOT shuffled
     opt2.no_flip = opt2.no_flip or not opt2.test_flip  # fixed (unflipped) test images unless --test_flip
+    # the test options also parse the train command line: test at 256x256 whatever the training load/crop sizes
+    # (load == fine -> crop offset is always 0, no random crop)
+    opt2.loadSize_w = opt2.loadSize_h = opt2.fineSize_w = opt2.fineSize_h = ru.TEST_SIZE
+    if opt.test_dataroot:
+        opt2.dataroot = opt.test_dataroot
+    if opt.test_phase:
+        opt2.phase = opt.test_phase
     data_loader = CreateDataLoader(opt)
     dataset = data_loader.load_data()
     data_loader_test = CreateDataLoader(opt2)
@@ -207,7 +214,7 @@ if __name__ == '__main__':
 
         # ------------------------------------------------------------ per-epoch test
         test_start = time.time()
-        full = epoch >= opt.full_test_from
+        full = opt.test_always_full or epoch >= opt.full_test_from
         test_n, ssim_test_avg, psnr_test_avg = evaluate(model, dataset_test, opt, epoch,
                                                         None if full else opt.quick_test_n, test_img_dir)
         test_time = time.time() - test_start

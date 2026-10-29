@@ -160,6 +160,16 @@ from .base_model import BaseModel
 from . import networks
 
 KD_FEAT_LAYERS = ('enc3', 'mid', 'unet', 'vit')
+
+
+def run_config_opt(opt):
+    """'opt' dict of <checkpoints_dir>/<name>/config.json (written by train_new.py), {} if missing."""
+    try:
+        import json
+        with open(os.path.join(opt.checkpoints_dir, opt.name, 'config.json')) as f:
+            return json.load(f).get('opt', {})
+    except Exception:
+        return {}
 # teacher channels at the distilled points (LKAT_network, width 64)
 TEACHER_FEAT_CH = {'enc3': 256, 'mid': 64, 'unet': 64, 'vit': 64}
 
@@ -223,6 +233,9 @@ class studentModel(BaseModel):
     @staticmethod
     def modify_commandline_options(parser, is_train=True):
         parser.add_argument('--student_width', type=int, default=32, help='student generator width (teacher: 64)')
+        parser.add_argument('--student_no_vit', action='store_true',
+                            help='student without the ViT branch (LKATStudent_network(use_vit=False)); at test time '
+                                 'also taken from the run config.json')
         if is_train:
             parser.add_argument('--lambda_L1', type=float, default=100.0, help='weight for L1 loss')
             parser.add_argument('--teacher_ckpt', type=str, default='', help='teacher G3 .pth (LKAT_network state_dict)')
@@ -248,6 +261,11 @@ class studentModel(BaseModel):
             bad = [s for s in self.kd_layers if s not in KD_FEAT_LAYERS]
             if bad:
                 raise ValueError('--kd_feat_layers: unknown %s (choices: %s)' % (bad, ', '.join(KD_FEAT_LAYERS)))
+            if opt.student_no_vit and 'vit' in self.kd_layers:
+                raise ValueError('--kd_feat_layers vit needs the ViT branch (drop --student_no_vit)')
+        if not self.isTrain and not opt.student_no_vit and run_config_opt(opt).get('student_no_vit'):
+            opt.student_no_vit = True  # test.py / benchmark.py: build the run's no-ViT student
+            print('student_no_vit=True from the run config.json')
         # specify the models you want to save to the disk. The program will call base_model.save_networks and base_model.load_networks
         # A = the KD feature adapters (training only, not part of the student generator G3)
         if self.isTrain:
@@ -261,7 +279,7 @@ class studentModel(BaseModel):
         self.w_gan = opt.w_gan
         self.use_condition = opt.use_condition
         # load/define networks
-        self.netG3 = LKATStudent_network(width=opt.student_width).to(self.device)
+        self.netG3 = LKATStudent_network(width=opt.student_width, use_vit=not opt.student_no_vit).to(self.device)
         if self.isTrain:
             self.w_edge = opt.w_edge
             self.w_ssim = opt.w_ssim

@@ -24,6 +24,7 @@ from util import run_utils as ru
 def main():
     opt = TestOptions().parse()
     opt.no_flip = opt.no_flip or not opt.test_flip  # evaluate the real, unflipped test images
+    opt.loadSize_w = opt.loadSize_h = opt.fineSize_w = opt.fineSize_h = ru.TEST_SIZE  # 256x256, no random crop
     torch.manual_seed(opt.seed)
     data_loader_test = CreateDataLoader(opt)
     dataset_test = data_loader_test.load_data()

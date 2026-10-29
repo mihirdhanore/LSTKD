@@ -21,6 +21,7 @@ from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 from util.image_pool import ImagePool
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEST_SIZE = 256  # every test loader (per-epoch test, test.py) loads and crops 256x256 test images
 
 # KAIST test day sets. Scene names follow the KAIST multispectral benchmark set list
 # (set06 day/campus, set07 day/downtown, set08 day/road). We could not re-verify this

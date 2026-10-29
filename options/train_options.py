@@ -25,6 +25,12 @@ class TrainOptions(BaseOptions):
                             help='epochs >= this evaluate the full test set; earlier epochs a fixed subset (old: 15)')
         parser.add_argument('--quick_test_n', type=int, default=1000,
                             help='size of the fixed test subset (first N images of the unshuffled test set; old: 1001)')
+        parser.add_argument('--test_dataroot', type=str, default='',
+                            help='dataroot of the per-epoch test set (empty = --dataroot, old behaviour)')
+        parser.add_argument('--test_phase', type=str, default='',
+                            help='phase (subfolder) of the per-epoch test set, e.g. test_2k (empty = test_all/, old behaviour)')
+        parser.add_argument('--test_always_full', action='store_true',
+                            help='every per-epoch test uses the whole --test_phase set (ignores --quick_test_n/--full_test_from)')
         parser.add_argument('--train_metrics_every_step', action='store_true',
                             help='old behaviour: extra generator forward + train SSIM/PSNR on every step (slow); default only at print_freq')
         parser.add_argument('--no_lsgan', action='store_true', help='do *not* use least square GAN, if false, use vanilla GAN')

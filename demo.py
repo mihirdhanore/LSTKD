@@ -67,6 +67,8 @@ def get_args():
                    help="also load <epoch>_net_G3.pth from the teacher's run folder (e.g. 1) to show training progress")
     p.add_argument('--student_width', type=int, default=None,
                    help="student width; default: 'student_width' in the run's config.json, else the class default")
+    p.add_argument('--student_no_vit', action='store_true',
+                   help="student without the ViT branch; default: 'student_no_vit' in the run's config.json")
     p.add_argument('--device', default='cuda', choices=['cuda', 'cpu'])
     p.add_argument('--runs', type=int, default=20, help='timed runs per model (UI slider 1-50)')
     p.add_argument('--warmup', type=int, default=5, help='warm-up runs per model before timing')
@@ -128,21 +130,22 @@ def build_baseline(cfg):
                              not cfg.get('no_dropout', False), cfg.get('init_type', 'normal'), [])
 
 
-def build_student(cfg, width):
+def build_student(cfg, width, no_vit=False):
     try:
         from models import student_model
     except ImportError as e:
         sys.exit('--student given but models/student_model.py could not be imported (%s)' % e)
     width = width if width is not None else cfg.get('student_width')
+    extra = {'use_vit': False} if (no_vit or cfg.get('student_no_vit')) else {}  # default: the class default (ViT on)
     for name in STUDENT_FACTORIES:
         factory = getattr(student_model, name, None)
         if factory is None:
             continue
         if width is None:
-            return factory()
+            return factory(**extra)
         for kw in ('width', 'student_width', 'out_planes', 'ngf'):
             try:
-                return factory(**{kw: width})
+                return factory(**{kw: width}, **extra)
             except TypeError:
                 pass
         sys.exit('%s in models/student_model.py takes none of width/student_width/out_planes/ngf; '
@@ -282,7 +285,7 @@ class DemoApp:
                 continue
             cfg = {} if ckpt == UNTRAINED else run_config(ckpt)
             if key == 'student':
-                net = build_student(cfg, args.student_width)
+                net = build_student(cfg, args.student_width, args.student_no_vit)
             elif key == 'baseline':
                 net = build_baseline(cfg)
             else:  # teacher and its earlier epoch: same LKAT generator
