@@ -1,6 +1,8 @@
 """Efficiency benchmark of a generator (inference only, batch 1, 3x256x256).
 
   python benchmark.py --model lkat --name <run> [--which_epoch best]   (omit --which_epoch for random init)
+  python benchmark.py --model student --student_width 32 --name <run> [--which_epoch best]
+  python benchmark.py ... --device cpu   (CPU latency only; writes benchmark_cpu.csv, no power/energy/GPU memory)
 
 Measures params, FLOPs/MACs, checkpoint size, CUDA-synchronised latency/FPS, peak inference memory,
 average GPU power and energy per image (NVML), and training GPU-hours from the run's epoch_metrics.csv.
@@ -19,7 +21,7 @@ from options.test_options import TestOptions
 from util import run_utils as ru
 
 # which attribute is the inference generator for each model (students: add here)
-GENERATOR_ATTR = {'lkat': 'netG3', 'pix2pix': 'netG', 'cycle_gan': 'netG_A'}
+GENERATOR_ATTR = {'lkat': 'netG3', 'student': 'netG3', 'pix2pix': 'netG', 'cycle_gan': 'netG_A'}
 
 
 class BenchmarkOptions(TestOptions):
@@ -33,6 +35,8 @@ class BenchmarkOptions(TestOptions):
         parser.add_argument('--energy_counter', action='store_true',
                             help='also report NVML total-energy-counter J/img (on the RTX 5060 laptop it disagrees with '
                                  'power readings and nvidia-smi, so energy_j_per_img = avg power x time is the default)')
+        parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'],
+                            help='cpu: time the generator on the CPU (power/energy/GPU memory reported as N/A)')
         return parser
 
 
@@ -84,19 +88,28 @@ def count_flops(net, x):
 
 def main():
     opt = BenchmarkOptions().parse()
-    assert torch.cuda.is_available(), 'benchmark needs a CUDA GPU'
+    cpu = opt.device == 'cpu'
+    assert cpu or torch.cuda.is_available(), 'benchmark needs a CUDA GPU (or --device cpu)'
     model = create_model(opt)
     if opt.which_epoch:
         model.load_networks(opt.which_epoch)
     net, attr = get_generator(model, opt.model)
     net.eval()
     device = model.device
+    if cpu:  # models build on the GPU; time a CPU copy of the generator
+        device = torch.device('cpu')
+        net = net.to(device)
     out_dir = ru.run_dir(opt)
+    sync = (lambda: None) if cpu else torch.cuda.synchronize
     x = torch.randn(1, opt.input_nc, opt.fineSize_h, opt.fineSize_w, device=device)
 
     res = {'model': opt.model, 'name': opt.name, 'generator': attr,
            'checkpoint': opt.which_epoch or 'random_init', 'input': 'x'.join(map(str, x.shape)),
-           'gpu': torch.cuda.get_device_name(0), 'torch': torch.__version__}
+           'device': 'cpu' if cpu else 'cuda',
+           'gpu': 'N/A' if cpu else torch.cuda.get_device_name(0), 'torch': torch.__version__}
+    if cpu:
+        res['cpu'] = ru.platform.processor() or ru.platform.machine()
+        res['cpu_threads'] = torch.get_num_threads()
     res['params_m'] = sum(p.numel() for p in net.parameters()) / 1e6
     res.update(count_flops(net, x))
 
@@ -110,7 +123,12 @@ def main():
         os.remove(tmp)
 
     handle = None
+    if cpu:
+        for k in ('idle_power_w', 'avg_power_w', 'energy_j_per_img', 'peak_infer_mem_mb', 'peak_infer_mem_above_weights_mb'):
+            res[k] = 'N/A'
     try:
+        if cpu:
+            raise RuntimeError('--device cpu')
         import pynvml
         pynvml.nvmlInit()
         handle = pynvml.nvmlDeviceGetHandleByIndex(opt.gpu_ids[0] if opt.gpu_ids else 0)
@@ -120,7 +138,7 @@ def main():
     with torch.inference_mode():
         for _ in range(opt.warmup):
             net(x)
-        torch.cuda.synchronize()
+        sync()
 
         if handle is not None and opt.idle_seconds > 0:
             idle = PowerSampler(handle, opt.power_interval_ms / 1000)
@@ -129,8 +147,9 @@ def main():
             idle.stop()
             res['idle_power_w'] = float(np.mean(idle.samples)) if idle.samples else float('nan')
 
-        torch.cuda.reset_peak_memory_stats()
-        mem_before = torch.cuda.memory_allocated()
+        if not cpu:
+            torch.cuda.reset_peak_memory_stats()
+            mem_before = torch.cuda.memory_allocated()
         sampler = None
         energy0 = None
         if handle is not None and opt.energy_counter:
@@ -146,7 +165,7 @@ def main():
         for _ in range(opt.iters):
             t0 = time.perf_counter()
             net(x)
-            torch.cuda.synchronize()
+            sync()
             times.append(time.perf_counter() - t0)
         total = time.perf_counter() - t_start
         if sampler is not None:
@@ -165,9 +184,10 @@ def main():
 
     t = np.array(times) * 1000
     res.update({'iters': opt.iters, 'latency_ms': float(t.mean()), 'latency_median_ms': float(np.median(t)),
-                'latency_p95_ms': float(np.percentile(t, 95)), 'fps': 1000.0 / float(t.mean()),
-                'peak_infer_mem_mb': torch.cuda.max_memory_allocated() / 2 ** 20,
-                'peak_infer_mem_above_weights_mb': (torch.cuda.max_memory_allocated() - mem_before) / 2 ** 20})
+                'latency_p95_ms': float(np.percentile(t, 95)), 'fps': 1000.0 / float(t.mean())})
+    if not cpu:
+        res.update({'peak_infer_mem_mb': torch.cuda.max_memory_allocated() / 2 ** 20,
+                    'peak_infer_mem_above_weights_mb': (torch.cuda.max_memory_allocated() - mem_before) / 2 ** 20})
 
     em = ru.read_csv(os.path.join(out_dir, 'epoch_metrics.csv'))
     if em:
@@ -176,12 +196,16 @@ def main():
         res['train_gpu_h'] = res['train_time_s'] / 3600.0
         res['train_peak_mem_mb'] = max(float(r['peak_gpu_mem_mb']) for r in em)
 
-    fields = ['model', 'name', 'generator', 'checkpoint', 'input', 'gpu', 'torch', 'params_m', 'flops_g', 'macs_g',
+    fields = ['model', 'name', 'generator', 'checkpoint', 'input'] + (['device', 'cpu', 'cpu_threads'] if cpu else []) + [
+              'gpu', 'torch', 'params_m', 'flops_g', 'macs_g',
               'thop_macs_g', 'file_size_mb', 'iters', 'latency_ms', 'latency_median_ms', 'latency_p95_ms', 'fps',
               'peak_infer_mem_mb', 'peak_infer_mem_above_weights_mb', 'idle_power_w', 'avg_power_w',
               'power_samples', 'energy_j_per_img', 'energy_counter_j_per_img', 'train_epochs', 'train_time_s',
               'train_gpu_h', 'train_peak_mem_mb']
-    ru.write_csv(os.path.join(out_dir, 'benchmark.csv'), [res], fields)
+    if getattr(opt, 'student_width', None) is not None:
+        res['student_width'] = opt.student_width
+        fields.insert(fields.index('generator') + 1, 'student_width')
+    ru.write_csv(os.path.join(out_dir, 'benchmark_cpu.csv' if cpu else 'benchmark.csv'), [res], fields)
     for k in fields:
         if k in res:
             print('%-32s %s' % (k, res[k]))

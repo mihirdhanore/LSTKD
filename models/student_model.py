@@ -1,3 +1,4 @@
+import os
 from functools import partial
 import torch
 import torch.nn as nn
@@ -148,3 +149,286 @@ class LKATStudent_network(nn.Module):
         if return_feats:
             return f_rgb, feats
         return f_rgb
+
+
+# ----------------------------------------------------------------------------- training model (--model student)
+from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+from models.lkat_model import LKAT_network, NLayerDiscriminator, check_img_data_range
+from models.vgg import Vgg16
+from util.image_pool import ImagePool
+from .base_model import BaseModel
+from . import networks
+
+KD_FEAT_LAYERS = ('enc3', 'mid', 'unet', 'vit')
+# teacher channels at the distilled points (LKAT_network, width 64)
+TEACHER_FEAT_CH = {'enc3': 256, 'mid': 64, 'unet': 64, 'vit': 64}
+
+
+def student_feat_ch(width):
+    return {'enc3': width * 4, 'mid': width, 'unet': width, 'vit': width}
+
+
+def teacher_feat_module(teacher, layer):
+    # where each distilled feature comes out of LKAT_network (read with forward hooks)
+    return {'enc3': teacher.decoder1.encoder,  # output[0]: 256ch @ 32x32
+            'mid': teacher.decoder1,           # 64ch @ 128x128
+            'unet': teacher.decoder2,          # 64ch @ 256x256
+            'vit': teacher.Ence}[layer]        # 64ch @ 256x256
+
+
+def load_teacher(path, device):
+    """Frozen LKAT-GAN teacher from a G3 state_dict ('module.' prefixes stripped)."""
+    teacher = LKAT_network()
+    sd = torch.load(path, map_location='cpu', weights_only=True)
+    sd = {(k[7:] if k.startswith('module.') else k): v for k, v in sd.items()}
+    teacher.load_state_dict(sd)
+    teacher.to(device).eval()
+    for p in teacher.parameters():
+        p.requires_grad = False
+    return teacher
+
+
+def sobel_magnitude(img):
+    """Sobel gradient magnitude of the luminance of an (N,3,H,W) image."""
+    y = 0.299 * img[:, 0:1] + 0.587 * img[:, 1:2] + 0.114 * img[:, 2:3]
+    kx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]], device=img.device, dtype=img.dtype)
+    k = torch.stack([kx, kx.t()]).unsqueeze(1)  # (2,1,3,3): d/dx, d/dy
+    g = F.conv2d(F.pad(y, (1, 1, 1, 1), mode='replicate'), k)
+    return torch.sqrt(g[:, 0:1] ** 2 + g[:, 1:2] ** 2 + 1e-6)
+
+
+def gaussian_ssim(x, y, window_size=11, sigma=1.5):
+    """Differentiable SSIM (gaussian window, valid conv, per channel) of images in [0, 1]."""
+    c = x.shape[1]
+    coords = torch.arange(window_size, device=x.device, dtype=x.dtype) - window_size // 2
+    g = torch.exp(-coords ** 2 / (2 * sigma ** 2))
+    g = g / g.sum()
+    w = (g[:, None] * g[None, :]).expand(c, 1, window_size, window_size).contiguous()
+    mu_x = F.conv2d(x, w, groups=c)
+    mu_y = F.conv2d(y, w, groups=c)
+    sxx = F.conv2d(x * x, w, groups=c) - mu_x ** 2
+    syy = F.conv2d(y * y, w, groups=c) - mu_y ** 2
+    sxy = F.conv2d(x * y, w, groups=c) - mu_x * mu_y
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    s = ((2 * mu_x * mu_y + c1) * (2 * sxy + c2)) / ((mu_x ** 2 + mu_y ** 2 + c1) * (sxx + syy + c2))
+    return s.mean()
+
+
+class studentModel(BaseModel):
+    """LSTKD student: lkatModel's training loop (same D, losses, optimizers, LR rule) with LKATStudent_network
+    as netG3, plus optional edge/SSIM losses and output/feature distillation from a frozen LKAT-GAN teacher."""
+    def name(self):
+        return 'student_model'
+
+    @staticmethod
+    def modify_commandline_options(parser, is_train=True):
+        parser.add_argument('--student_width', type=int, default=32, help='student generator width (teacher: 64)')
+        if is_train:
+            parser.add_argument('--lambda_L1', type=float, default=100.0, help='weight for L1 loss')
+            parser.add_argument('--teacher_ckpt', type=str, default='', help='teacher G3 .pth (LKAT_network state_dict)')
+            parser.add_argument('--no_kd', action='store_true', help='baseline: no teacher, KD losses off')
+            parser.add_argument('--w_kd_out', type=float, default=1.0, help='weight of the low-pass output KD loss')
+            parser.add_argument('--kd_lowpass', type=int, default=8, help='avg-pool kernel for output KD (1 = no blur)')
+            parser.add_argument('--w_kd_feat', type=float, default=0.5, help='weight of the feature KD loss')
+            parser.add_argument('--kd_feat_layers', type=str, default='enc3,mid',
+                                help='comma list of feature KD points among %s (empty = none)' % ','.join(KD_FEAT_LAYERS))
+            parser.add_argument('--w_edge', type=float, default=0.0, help='weight of the Sobel edge loss')
+            parser.add_argument('--w_ssim', type=float, default=0.0, help='weight of the (1 - SSIM) loss')
+        return parser
+
+    def initialize(self, opt):
+        BaseModel.initialize(self, opt)
+        self.isTrain = opt.isTrain
+        # specify the training losses you want to print out. The program will call base_model.get_current_losses
+        self.loss_names = ['G_GAN', 'L1', 'vgg', 'tv', 'edge', 'ssim', 'kd_out', 'kd_feat', 'D_real', 'D_fake']
+        self.use_kd = self.isTrain and not opt.no_kd
+        self.kd_layers = []
+        if self.use_kd:
+            self.kd_layers = [s.strip() for s in opt.kd_feat_layers.split(',') if s.strip()]
+            bad = [s for s in self.kd_layers if s not in KD_FEAT_LAYERS]
+            if bad:
+                raise ValueError('--kd_feat_layers: unknown %s (choices: %s)' % (bad, ', '.join(KD_FEAT_LAYERS)))
+        # specify the models you want to save to the disk. The program will call base_model.save_networks and base_model.load_networks
+        # A = the KD feature adapters (training only, not part of the student generator G3)
+        if self.isTrain:
+            self.model_names = ['G3', 'D'] + (['A'] if self.kd_layers else [])
+        else:  # during test time, only load Gs
+            self.model_names = ['G3']
+        # use_gan
+        self.use_gan = opt.use_GAN
+        self.w_vgg = opt.w_vgg
+        self.w_tv = opt.w_tv
+        self.w_gan = opt.w_gan
+        self.use_condition = opt.use_condition
+        # load/define networks
+        self.netG3 = LKATStudent_network(width=opt.student_width).to(self.device)
+        if self.isTrain:
+            self.w_edge = opt.w_edge
+            self.w_ssim = opt.w_ssim
+            self.w_kd_out = opt.w_kd_out
+            self.w_kd_feat = opt.w_kd_feat
+            self.kd_lowpass = max(1, opt.kd_lowpass)
+            if self.use_condition == 1:
+                self.netD =NLayerDiscriminator(6).to(self.device)
+            else:
+                self.netD = NLayerDiscriminator(3).to(self.device)
+            self.fake_AB_pool = ImagePool(opt.pool_size)
+            # define loss functions
+            self.criterionL1 = torch.nn.L1Loss()
+            self.criterionGAN = networks.GANLoss(use_lsgan=opt.no_lsgan).to(self.device)
+            # load vgg network
+            self.vgg = Vgg16().to(self.device)
+            # frozen teacher, read through forward hooks; 1x1 adapters (student ch -> teacher ch) trained with G
+            self.teacher = None
+            self.teacher_feats = {}
+            g_params = list(self.netG3.parameters())
+            if self.use_kd:
+                if not opt.teacher_ckpt or not os.path.isfile(opt.teacher_ckpt):
+                    raise FileNotFoundError('--model student needs --teacher_ckpt <teacher G3 .pth> (got %r), '
+                                            'or --no_kd for the no-distillation baseline' % opt.teacher_ckpt)
+                self.teacher = load_teacher(opt.teacher_ckpt, self.device)
+                print('KD teacher loaded from %s' % opt.teacher_ckpt)
+                for layer in self.kd_layers:
+                    teacher_feat_module(self.teacher, layer).register_forward_hook(self._teacher_hook(layer))
+                if self.kd_layers:
+                    s_ch = student_feat_ch(opt.student_width)
+                    self.netA = nn.ModuleDict({l: nn.Conv2d(s_ch[l], TEACHER_FEAT_CH[l], 1)
+                                               for l in self.kd_layers}).to(self.device)
+                    g_params += list(self.netA.parameters())
+            self.optimizers=[]
+            # initialize optimizers
+            # --optimizer adam (default, LKAT-GAN paper) or adamw (original code, use with --lr 0.0005)
+            self.optimizer_G = networks.make_optimizer(g_params, opt)
+            self.optimizer_D = networks.make_optimizer(self.netD.parameters(), opt)
+            self.optimizers.append(self.optimizer_G)
+            self.optimizers.append(self.optimizer_D)
+        # losses that are switched off stay 0 so every run logs the same columns
+        zero = torch.zeros((), device=self.device)
+        self.loss_edge = self.loss_ssim = self.loss_kd_out = self.loss_kd_feat = zero
+
+    def _teacher_hook(self, layer):
+        def hook(module, inputs, output):
+            self.teacher_feats[layer] = output[0] if layer == 'enc3' else output
+        return hook
+
+    def set_input(self, input):
+        AtoB = self.opt.which_direction == 'AtoB'
+        self.real_A = input['A' if AtoB else 'B'].to(self.device)
+        self.real_B = input['B' if AtoB else 'A'].to(self.device)
+        self.image_paths = input['A_paths' if AtoB else 'B_paths']
+
+
+    def forward(self):
+        if self.kd_layers:
+            self.fake_B, self.student_feats = self.netG3(self.real_A, return_feats=True)
+        else:
+            self.fake_B= self.netG3(self.real_A)
+        if self.use_kd:
+            with torch.no_grad():
+                self.teacher_feats = {}
+                self.teacher_B = self.teacher(self.real_A)
+
+    # test / per-epoch evaluation: student only, no teacher forward
+    def test(self):
+        with torch.no_grad():
+            self.fake_B = self.netG3(self.real_A)
+
+    def backward_D(self):
+        # Fake
+        # stop backprop to the generator by detaching fake_B
+        if self.use_condition == 1:
+            fake_AB = self.fake_AB_pool.query(torch.cat((self.real_A, self.fake_B), 1))
+        else:
+            fake_AB = self.fake_B
+        pred_fake = self.netD(fake_AB.detach())
+        self.loss_D_fake = self.criterionGAN(pred_fake, False)
+
+        # Real
+        if self.use_condition == 1:
+            real_AB = torch.cat((self.real_A, self.real_B), 1)
+        else:
+            real_AB = self.real_B
+        pred_real = self.netD(real_AB)
+        self.loss_D_real = self.criterionGAN(pred_real, True)
+
+        # Combined loss
+        self.loss_D = (self.loss_D_fake + self.loss_D_real) * 0.5
+
+        self.loss_D.backward()
+    def backward_G(self):
+        if self.use_condition == 1:
+            fake_AB = torch.cat((self.real_A, self.fake_B), 1)
+        else:
+            fake_AB = self.fake_B
+        pred_fake = self.netD(fake_AB)
+        self.loss_G_GAN = self.criterionGAN(pred_fake, True)
+        # Second, G(A) = B (unweighted, as in lkatModel: --lambda_L1 is parsed but not applied there either)
+        self.loss_L1 = self.criterionL1(self.fake_B, self.real_B)
+        # vgg loss
+        self.real_B_features = self.vgg(self.real_B)
+        self.fake_B_features = self.vgg(self.fake_B)
+        self.loss_vgg = self.criterionL1(self.fake_B_features[1], self.real_B_features[1]) * 1 + self.criterionL1(
+            self.fake_B_features[2], self.real_B_features[2]) * 1 + self.criterionL1(self.fake_B_features[3],self.real_B_features[
+             3]) * 1 + self.criterionL1(self.fake_B_features[0], self.real_B_features[0]) * 1
+        # TV loss
+        diff_i = torch.sum(torch.abs(self.fake_B[:, :, :, 1:] - self.fake_B[:, :, :, :-1]))
+        diff_j = torch.sum(torch.abs(self.fake_B[:, :, 1:, :] - self.fake_B[:, :, :-1, :]))
+        self.tv_loss = (diff_i + diff_j) / (256 * 256)
+        self.loss_tv = self.tv_loss
+
+        self.loss_G = self.loss_G_GAN * self.w_gan + self.loss_vgg * self.w_vgg +self.tv_loss*self.w_tv+self.loss_L1
+        # edge loss: L1 between Sobel gradient magnitudes of the luminance
+        if self.w_edge > 0:
+            self.loss_edge = self.criterionL1(sobel_magnitude(self.fake_B), sobel_magnitude(self.real_B))
+            self.loss_G = self.loss_G + self.loss_edge * self.w_edge
+        # SSIM loss: 1 - SSIM on images mapped from [-1, 1] to [0, 1]
+        if self.w_ssim > 0:
+            self.loss_ssim = 1 - gaussian_ssim((self.fake_B + 1) / 2, (self.real_B + 1) / 2)
+            self.loss_G = self.loss_G + self.loss_ssim * self.w_ssim
+        if self.use_kd:
+            # output KD: L1 between low-passed (avg-pooled, kernel kd_lowpass) student and teacher outputs
+            k = self.kd_lowpass
+            if k > 1:
+                self.loss_kd_out = self.criterionL1(F.avg_pool2d(self.fake_B, k), F.avg_pool2d(self.teacher_B, k))
+            else:
+                self.loss_kd_out = self.criterionL1(self.fake_B, self.teacher_B)
+            self.loss_G = self.loss_G + self.loss_kd_out * self.w_kd_out
+            # feature KD: mean over the selected layers of L1(adapter(student feature), teacher feature)
+            if self.kd_layers:
+                self.loss_kd_feat = sum(self.criterionL1(self.netA[l](self.student_feats[l]), self.teacher_feats[l])
+                                        for l in self.kd_layers) / len(self.kd_layers)
+                self.loss_G = self.loss_G + self.loss_kd_feat * self.w_kd_feat
+        self.loss_G.backward()
+
+    def optimize_parameters(self):
+        self.forward()
+        # update D
+        self.set_requires_grad(self.netD, True)
+        self.optimizer_D.zero_grad()
+        self.backward_D()
+        self.optimizer_D.step()
+        # update G
+        self.set_requires_grad(self.netD, False)
+        self.optimizer_G.zero_grad()
+        self.backward_G()
+        self.optimizer_G.step()
+    def get_img_gen(self, input):
+        AtoB = self.opt.which_direction == 'AtoB'
+        self.real_B = input['B' if AtoB else 'A'].to(self.device)
+        self.fake_B= self.netG3(self.real_A)
+        return ((self.fake_B + 1) / 2)*255
+
+    def get_img_label(self, input):
+        AtoB = self.opt.which_direction == 'AtoB'
+        self.real_B = input['B' if AtoB else 'A'].to(self.device)
+        return ((self.real_B + 1) / 2)*255
+
+    def get_img_nir(self, input):
+        AtoB = self.opt.which_direction == 'AtoB'
+        self.real_A = input['A' if AtoB else 'B'].to(self.device)
+        return ((self.real_A + 1) / 2)*255
+
+    def get_psnr(self,img1, img2):
+        return peak_signal_noise_ratio(img1, img2, data_range=check_img_data_range(img1))
+    def get_ssim(self,img1, img2):
+        return structural_similarity(img1, img2, channel_axis=(-1 if len(img1.shape)==3 else None), data_range=check_img_data_range(img1))
